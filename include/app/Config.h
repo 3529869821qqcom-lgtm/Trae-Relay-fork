@@ -22,7 +22,7 @@ struct Config {
     int minRequestIntervalMs = 0;
     // ===== startup =====
     bool autoStart = false;              // 仅回显，权威在注册表
-    bool startMinimizedToTray = true;
+    bool startMinimizedToTray = false;    // 启动时最小化到托盘（默认不勾选）
     bool minimizeToTrayOnClose = true;
     std::string trayClickAction = "show";   // show | none
     bool singleInstance = true;
@@ -46,6 +46,7 @@ struct Config {
     // ===== accounts =====
     bool accountsAutoDiscover = true;
     bool checkinEnabled = true;
+    bool showWindowOnStart = true;       // 启动时显示主界面（默认勾选；托盘默认一直在）
     int checkinHour = 10;
     int checkinMinute = 0;
     std::string poolSelectBy = "credits";   // credits | roundRobin
@@ -57,6 +58,7 @@ struct Config {
     bool logRedactSecrets = true;
     // ===== models =====
     std::vector<ModelConfig> models;
+    std::string selectedModel;               // 当前选中的模型 config_name（空=第一个）
     // ===== 运行时 =====
     std::string path;                       // 实际配置文件路径（exe 同目录 config.json）
     bool readOnlyMode = false;              // version 过高 → 拒绝写回

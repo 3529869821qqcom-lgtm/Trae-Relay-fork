@@ -16,7 +16,9 @@ void WindowController::renderPageContent(HDC target, HWND hwnd, int page) {
             usagePageIdx_, usageTotalPages_, pagerX_, usageEmpty_, usageDragging_ });
     }
     else if(page == PAGE_CREDENTIALS) paintCredentialsPage(dc,width,height);
-    else paintSettingsPage(dc, width, height);
+    else if (page == PAGE_SETTINGS) paintSettingsPage(dc, width, height);
+    else if (page == PAGE_CHAT) paintChatPage(dc, width, height);
+    else paintAboutPage(dc, width, height);
 }
 
 void WindowController::paintPage(HWND hwnd, int page) {
@@ -31,15 +33,20 @@ void WindowController::layoutAll(HWND hwnd) {
     int height = logicalHeight(hwnd);
     // 顶部仪器带上的横向 tab
     place(hwnd, navStatus_, { 20, 0, 84, TOPBAR_H });
-    place(hwnd, navUsage_, { 108, 0, 84, TOPBAR_H });
-    place(hwnd, navCredentials_, { 196, 0, 100, TOPBAR_H });
-    place(hwnd, navSettings_, { 300, 0, 92, TOPBAR_H });
+    place(hwnd, navChat_, { 108, 0, 72, TOPBAR_H });   // 对话移到第二栏
+    place(hwnd, navUsage_, { 184, 0, 84, TOPBAR_H });
+    place(hwnd, navCredentials_, { 272, 0, 100, TOPBAR_H });
+    place(hwnd, navSettings_, { 376, 0, 92, TOPBAR_H });
+    place(hwnd, navAbout_, { 472, 0, 92, TOPBAR_H });
     place(hwnd, pageCredentials_, {0, TOPBAR_H, width, height - TOPBAR_H});
     place(hwnd, pageStatus_, { 0, TOPBAR_H, width, height - TOPBAR_H });
     place(hwnd, pageSettings_, { 0, TOPBAR_H, width, height - TOPBAR_H });
+    place(hwnd, pageAbout_, { 0, TOPBAR_H, width, height - TOPBAR_H });
+    place(hwnd, pageChat_, { 0, TOPBAR_H, width, height - TOPBAR_H });
     place(hwnd, pageUsage_, { 0, TOPBAR_H, width, height - TOPBAR_H });
     layoutStatusPage();
     layoutSettingsPage();
+    layoutChatPage();
     layoutUsagePage();
     layoutCredentialsPage();
 }
@@ -52,6 +59,10 @@ void WindowController::createNavControls(HWND hwnd) {
     navCredentials_ = makeControl(hwnd,L"凭据管理",WS_VISIBLE|BS_OWNERDRAW|BS_NOTIFY,IDC_NAV_CREDENTIALS);
     navSettings_ = makeControl(hwnd, L"偏好设置", WS_VISIBLE | BS_OWNERDRAW | BS_NOTIFY,
                                 IDC_NAV_SETTINGS);
+    navAbout_ = makeControl(hwnd, L"关于作者", WS_VISIBLE | BS_OWNERDRAW | BS_NOTIFY,
+                             IDC_NAV_ABOUT);
+    navChat_ = makeControl(hwnd, L"对话", WS_VISIBLE | BS_OWNERDRAW | BS_NOTIFY,
+                            IDC_NAV_CHAT);
 }
 
 void WindowController::createPages(HWND hwnd) {
@@ -64,10 +75,16 @@ void WindowController::createPages(HWND hwnd) {
                                   0, 0, 0, 0, hwnd, reinterpret_cast<HMENU>(kPageControlBase + PAGE_USAGE), instance, this);
     pageCredentials_ = CreateWindowExW(WS_EX_CONTROLPARENT,L"TraeRelayPage",L"",WS_CHILD|WS_CLIPSIBLINGS|WS_CLIPCHILDREN,
         0,0,0,0,hwnd,reinterpret_cast<HMENU>(kPageControlBase+PAGE_CREDENTIALS),instance,this);
+    pageAbout_ = CreateWindowExW(WS_EX_CONTROLPARENT, L"TraeRelayPage", L"", WS_CHILD | WS_CLIPSIBLINGS | WS_CLIPCHILDREN,
+                                  0, 0, 0, 0, hwnd, reinterpret_cast<HMENU>(kPageControlBase + PAGE_ABOUT), instance, this);
+    pageChat_ = CreateWindowExW(WS_EX_CONTROLPARENT, L"TraeRelayPage", L"", WS_CHILD | WS_CLIPSIBLINGS | WS_CLIPCHILDREN,
+                                 0, 0, 0, 0, hwnd, reinterpret_cast<HMENU>(kPageControlBase + PAGE_CHAT), instance, this);
     createCredentialsControls();
     createStatusControls();
     createSettingsControls();
     createUsageControls();
+    createChatControls();
+    loadChatHistory();
     applyControlFonts(hwnd);
 }
 
@@ -95,13 +112,19 @@ void WindowController::destroyUi() {
     if(navCredentials_)DestroyWindow(navCredentials_);
     pageCredentials_=navCredentials_=nullptr;
     if (pageStatus_) DestroyWindow(pageStatus_);
+    if (pageAbout_) DestroyWindow(pageAbout_);
     if (pageSettings_) DestroyWindow(pageSettings_);
     if (pageUsage_) DestroyWindow(pageUsage_);
+    destroyChatBubbleEdits();
+    if (pageChat_) DestroyWindow(pageChat_);
     if (navStatus_) DestroyWindow(navStatus_);
     if (navUsage_) DestroyWindow(navUsage_);
     if (navSettings_) DestroyWindow(navSettings_);
-    pageStatus_ = pageSettings_ = pageUsage_ = nullptr;
-    navStatus_ = navUsage_ = navSettings_ = nullptr;
+    if (navAbout_) DestroyWindow(navAbout_);
+    if (navChat_) DestroyWindow(navChat_);
+    pageStatus_ = pageSettings_ = pageUsage_ = pageAbout_ = pageChat_ = nullptr;
+    navStatus_ = navUsage_ = navSettings_ = navAbout_ = navChat_ = nullptr;
+    chatInput_ = chatSend_ = chatClear_ = chatModel_ = nullptr;
     usageRows_.clear();
     modelCatalogNames_.clear();
     modelCatalogCaps_.clear();
@@ -125,9 +148,13 @@ void WindowController::setPage(int page) {
     ShowWindow(pageStatus_, page == PAGE_STATUS ? SW_SHOW : SW_HIDE);
     ShowWindow(pageSettings_, page == PAGE_SETTINGS ? SW_SHOW : SW_HIDE);
     ShowWindow(pageUsage_, page == PAGE_USAGE ? SW_SHOW : SW_HIDE);
+    ShowWindow(pageAbout_, page == PAGE_ABOUT ? SW_SHOW : SW_HIDE);
+    ShowWindow(pageChat_, page == PAGE_CHAT ? SW_SHOW : SW_HIDE);
     InvalidateRect(navStatus_, nullptr, FALSE);
     InvalidateRect(navUsage_, nullptr, FALSE);
     InvalidateRect(navSettings_, nullptr, FALSE);
+    InvalidateRect(navAbout_, nullptr, FALSE);
+    InvalidateRect(navChat_, nullptr, FALSE);
     InvalidateRect(hwnd_, nullptr, FALSE);
     if (page == PAGE_STATUS) {
         refreshStatusPage(hwnd_);

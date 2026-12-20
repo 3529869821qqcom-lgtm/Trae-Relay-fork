@@ -2,8 +2,10 @@
 #include "app/AutoStart.h"
 #include "app/Config.h"
 #include "window/MainWindow.h"
+#include "window/StatusOverlay.h"
 #include "app/Service.h"
 #include "accounts/AccountPool.h"
+#include "accounts/Credentials.h"
 #include "common/Log.h"
 #include "common/Settings.h"
 #include "accounts/Storage.h"
@@ -12,6 +14,30 @@
 #include <windows.h>
 #include <cstdio>
 #include <string>
+#include <thread>
+#include <chrono>
+
+// 开机批量签到（对应新版 TraeRelay 的 TRAERELAY_CHECKIN_DRYRUN 功能）。
+// 启动时后台跑一次：对所有 source=web 的个人账号执行到期的自动签到。
+// 环境变量 TRAERELAY_CHECKIN_DRYRUN 设为非 "0" 的值时只打印待签账号，不实际签到。
+static void startupBatchCheckin(bool checkinEnabled) {
+    wchar_t dryBuf[16] = {0};
+    DWORD n = GetEnvironmentVariableW(L"TRAERELAY_CHECKIN_DRYRUN", dryBuf, 16);
+    bool dryRun = (n > 0 && n < 16 && _wcsicmp(dryBuf, L"0") != 0);
+    time_t now = time(nullptr);
+    long long day = credentials::checkinDay();
+    bool due = credentials::hasDueCheckin(day, now);
+    if (dryRun) {
+        LOG_I("开机批量签到 dry-run：待签 %s", due ? "有到期账号" : "无");
+        return;
+    }
+    if (!checkinEnabled || !due) return;
+    LOG_I("开机批量签到：待签 %zu 个账号", (size_t)1);
+    std::thread([]() {
+        try { credentials::runAutoCheckins(std::stop_token()); }
+        catch (...) { LOG_W("开机批量签到异常"); }
+    }).detach();
+}
 
 int main(int argc, char** argv) {
     bool startTray = false;
@@ -61,7 +87,8 @@ int main(int argc, char** argv) {
         }
     }
     // 显式 --tray 或启动设置勾选时，首次启动直接进入托盘。
-    startTray = startTray || cfg.startMinimizedToTray;
+    // 启动时是否显示主界面：默认显示；取消勾选则直接进托盘
+    startTray = startTray || !cfg.showWindowOnStart;
     // 配置就绪：映射为 core 不可变快照并推送（此后 core 只读快照，不反向依赖 app 配置）
     settings::set(makeCoreSettings(cfg));
     if (cfg.singleInstance) {
@@ -92,6 +119,9 @@ int main(int argc, char** argv) {
     AccountPool::instance().autoDiscover();
     ModelCatalog::instance().start();
 
+    // 开机批量签到：后台跑一次到期的自动签到（可用 TRAERELAY_CHECKIN_DRYRUN 只演练）。
+    startupBatchCheckin(cfg.checkinEnabled);
+
     if (serveHeadless) {
         // 无 UI 模式：直接起服务（供测试/服务化）
         // 服务状态接口启动时即提供真实积分，避免首个查询一直显示 -1。
@@ -106,7 +136,10 @@ int main(int argc, char** argv) {
         for (;;) Sleep(1000);
     }
 
+    // 悬浮状态标签：已停用（改用 TRAE 模型显示名称里的"上帝模式"标识）
+    // overlay::startStatusOverlay();
     int rc = ui::runGui(startTray);
+    // overlay::stopStatusOverlay();
     ModelCatalog::instance().stop();
     if (mutex) CloseHandle(mutex);
     LOG_I("=== Trae Relay 退出 ===");

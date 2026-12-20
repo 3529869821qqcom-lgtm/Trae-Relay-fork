@@ -42,7 +42,7 @@ void WindowController::layoutSettingsPage() {
     placeField(pageSettings_, IDC_ED_PORT);
     place(pageSettings_, GetDlgItem(pageSettings_, IDC_CHK_LAN), { 360, 129, std::max(200, width - 420), 30 });
     place(pageSettings_, GetDlgItem(pageSettings_, IDC_CHK_AUTOSTART), { 60, 224, 220, 30 });
-    place(pageSettings_, GetDlgItem(pageSettings_, IDC_CHK_STARTMIN), { 60, 266, 240, 30 });
+    place(pageSettings_, GetDlgItem(pageSettings_, IDC_CHK_AUTOMIN), { 60, 266, 240, 30 });
     place(pageSettings_, GetDlgItem(pageSettings_, IDC_CHK_MINCLOSE), { 60, 308, 260, 30 });
     place(pageSettings_, GetDlgItem(pageSettings_, IDC_CHK_CHECKIN), { 60, 403, 240, 32 });
     placeField(pageSettings_, IDC_ED_HOUR);
@@ -57,12 +57,13 @@ void WindowController::createSettingsControls() {
                 WS_VISIBLE | BS_OWNERDRAW | BS_NOTIFY, IDC_CHK_LAN);
     makeControl(pageSettings_, L"开机自启动", WS_VISIBLE | BS_OWNERDRAW | BS_NOTIFY,
                 IDC_CHK_AUTOSTART);
-    makeControl(pageSettings_, L"启动时最小化到托盘", WS_VISIBLE | BS_OWNERDRAW | BS_NOTIFY,
-                IDC_CHK_STARTMIN);
+    // IDC_CHK_STARTMIN 已移除：托盘默认一直在，窗口显示由"启动时显示主界面"单独控制
     makeControl(pageSettings_, L"关闭窗口时最小化到托盘", WS_VISIBLE | BS_OWNERDRAW | BS_NOTIFY,
                 IDC_CHK_MINCLOSE);
     makeControl(pageSettings_, L"每日自动签到总开关", WS_VISIBLE | BS_OWNERDRAW | BS_NOTIFY,
                 IDC_CHK_CHECKIN);
+    makeControl(pageSettings_, L"启动时显示主界面", WS_VISIBLE | BS_OWNERDRAW | BS_NOTIFY,
+                IDC_CHK_AUTOMIN);
     makeControl(pageSettings_, L"", WS_VISIBLE | ES_NUMBER, IDC_ED_HOUR);
     makeControl(pageSettings_, L"", WS_VISIBLE | ES_NUMBER, IDC_ED_MINUTE);
     makeControl(pageSettings_, L"开启日志", WS_VISIBLE | BS_OWNERDRAW | BS_NOTIFY,
@@ -72,9 +73,9 @@ void WindowController::createSettingsControls() {
     setControlText(GetDlgItem(pageSettings_, IDC_ED_PORT), value);
     setChecked(IDC_CHK_LAN, cfg.allowLan);
     setChecked(IDC_CHK_AUTOSTART, autostart::isEnabled());
-    setChecked(IDC_CHK_STARTMIN, cfg.startMinimizedToTray);
     setChecked(IDC_CHK_MINCLOSE, cfg.minimizeToTrayOnClose);
     setChecked(IDC_CHK_CHECKIN, cfg.checkinEnabled);
+    setChecked(IDC_CHK_AUTOMIN, cfg.showWindowOnStart);
     swprintf(value, 64, L"%02d", cfg.checkinHour);
     setControlText(GetDlgItem(pageSettings_, IDC_ED_HOUR), value);
     swprintf(value, 64, L"%02d", cfg.checkinMinute);
@@ -112,9 +113,9 @@ void WindowController::applySettingsInstant(HWND hwnd) {
     cfg.servicePort = port;
     cfg.allowLan = isChecked(IDC_CHK_LAN);
     if (cfg.allowLan && cfg.apiKey.empty()) cfg.apiKey = crypto::genApiKey();
-    cfg.startMinimizedToTray = isChecked(IDC_CHK_STARTMIN);
     cfg.minimizeToTrayOnClose = isChecked(IDC_CHK_MINCLOSE);
     cfg.checkinEnabled = isChecked(IDC_CHK_CHECKIN);
+    cfg.showWindowOnStart = isChecked(IDC_CHK_AUTOMIN);
     if (!cfg.checkinEnabled) checkinWorker_.request_stop();
     cfg.checkinHour = hour;
     cfg.checkinMinute = minute;

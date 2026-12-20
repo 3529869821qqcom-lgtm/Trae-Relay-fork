@@ -9,6 +9,8 @@
 #include <thread>
 
 namespace ui {
+// 当前是否需要重启 Trae 才让结果审核 patch 生效（供定时器轮询）
+bool auditNeedRestart();
 class WindowController final {
 public:
     WindowController();
@@ -17,6 +19,7 @@ public:
     WindowController& operator=(const WindowController&) = delete;
     int runGui(bool startMinimized);
     int runSnapshot(const std::string& dirUtf8);
+    struct ChatBubble { std::string role, content; std::string model, time; }; // time/model 仅 assistant 用
 
 private:
     static constexpr int TOPBAR_H = 64;
@@ -25,7 +28,10 @@ private:
     static constexpr UINT WM_APP_TRAY = WM_APP + 1;
     static constexpr UINT WM_APP_CHECKIN_DONE = WM_APP + 2;
     static constexpr UINT WM_APP_CREDITS_DONE = WM_APP + 3;
-    enum Timers { kTimerSecond = 1, kTimerSavedHint, kTimerCreditsHint = 4, kTimerApiKeyHint };
+    static constexpr UINT WM_APP_CHAT_DELTA = WM_APP + 4;   // 流式增量追加到消息框
+    static constexpr UINT WM_APP_CHAT_DONE = WM_APP + 5;    // 一轮回复结束
+    static constexpr UINT WM_APP_CHAT_SYNC = WM_APP + 6;    // 异步同步气泡EDIT（避免绘制期串绘）
+    enum Timers { kTimerSecond = 1, kTimerSavedHint, kTimerCreditsHint = 4, kTimerApiKeyHint, kTimerChatCopied = 5 };
     static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
     static LRESULT CALLBACK pageProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
     bool snapshotMode_ = false;
@@ -37,6 +43,25 @@ private:
     HWND pageSettings_ = nullptr;
     HWND pageUsage_ = nullptr;
     HWND pageCredentials_ = nullptr, navCredentials_ = nullptr;
+    HWND pageAbout_ = nullptr, navAbout_ = nullptr;
+    HWND pageChat_ = nullptr, navChat_ = nullptr;
+    HWND chatInput_ = nullptr, chatSend_ = nullptr, chatClear_ = nullptr, chatModel_ = nullptr;
+    std::atomic<bool> chatBusy_{false};
+    std::jthread chatWorker_;
+    std::vector<std::pair<std::string,std::string>> chatHistory_; // (role, content) 待落盘缓冲
+    // 气泡视图：主线程维护的完整消息列表（role=username/assistant，content）
+    std::vector<ChatBubble> chatView_;
+    std::vector<HWND> chatBubbleEdits_; // 与 chatView_ 对应的只读 EDIT（可选中/双击/复制）
+    int chatScroll_ = 0;          // 消息区向下滚动的像素（0=在底部/最新）
+    int chatDragAnchor_ = -1;     // 拖动滚动条起点
+    bool chatAutoScroll_ = true;  // 是否跟随最新消息
+    bool chatDragging_ = false;   // 是否正在拖动滚动条
+    DWORD chatLastPaint_ = 0;     // 流式重绘节流时间戳
+    size_t chatCopiedIndex_ = (size_t)-1; // 最近复制的消息索引（显示"已复制"提示）
+    DWORD chatCopiedAt_ = 0;
+    int chatMaxScroll_ = 0;       // 当前最大滚动量（paint 时更新，供命中计算）
+    int chatTrackX_ = 0, chatTrackY_ = 0, chatTrackW_ = 0, chatTrackH_ = 0; // 滚动条轨道
+    int chatThumbY_ = 0, chatThumbH_ = 0;                                   // 滑块
     int credentialPage_ = 0;
     int credentialPagerX_ = 0, credentialSlotPage_[7] = {};
     std::vector<CredentialRow> credentialRows_;
@@ -52,6 +77,9 @@ private:
     HWND navSettings_ = nullptr;
     HWND navUsage_ = nullptr;
     HWND endpointTooltips_ = nullptr;
+    HWND comboListTip_ = nullptr;          // 下拉列表项的免费提示 tooltip
+    bool comboListSubclassed_ = false;
+    static LRESULT CALLBACK comboListSubclass(HWND, UINT, WPARAM, LPARAM, UINT_PTR, DWORD_PTR);
     int activePage_ = visual::PAGE_STATUS;
     // 使用记录分页状态（每页 20 条，最多保留最近 100 条）
     int usagePageIdx_ = 0;
@@ -75,6 +103,7 @@ private:
     int catalogVersion_ = -1; // 已填充到 UI 的模型目录版本（ModelCatalog::version）
     
     unsigned int statusTick_ = 0;
+    int lastAuditNeedRestart_ = -1; // 上次徽章的"需重启"状态（-1=未检测）
     
     
     HBRUSH brCanvas_ = nullptr;
@@ -147,6 +176,26 @@ private:
     std::string nativeEffortFor(Effort effort, const ModelCaps& caps);
     void loadModelSelection(HWND);
     void paintSettingsPage(visual::Canvas& dc, int width, int);
+    void paintAboutPage(visual::Canvas& dc, int width, int);
+    // 对话页（气泡式自绘）
+    void paintChatPage(visual::Canvas& dc, int width, int height);
+    void createChatControls();
+    void layoutChatPage();
+    void sendChat();
+    void appendChatText(const std::string& text); // 追加到当前 assistant 气泡
+    void flushChatHistory();
+    void loadChatHistory();
+    void scrollChat(int deltaLines);
+    void syncChatBubbleEdits(int width, int height, float scrollTop); // 同步只读EDIT数量/文本/位置
+    void destroyChatBubbleEdits();
+    void copyChatMessage(size_t index);
+    bool hitChatCopy(int px, int py, int ax, int ay, int aw, int ah, float scrollTop, size_t* outIndex);
+    bool hitChatBubble(int px, int py, float scrollTop, size_t* outIndex); // 双击气泡命中
+    bool hitChatWebCopy(int px, int py, float scrollTop, size_t* outIndex); // 网页复制按钮命中
+    void openChatTextDialog(size_t index);
+    void openChatWebCopy(size_t index);
+    LRESULT onChatDelta(WPARAM wp, LPARAM lp);
+    LRESULT onChatDone(WPARAM wp, LPARAM lp);
     void layoutSettingsPage();
     void createSettingsControls();
     void applySettingsInstant(HWND hwnd);

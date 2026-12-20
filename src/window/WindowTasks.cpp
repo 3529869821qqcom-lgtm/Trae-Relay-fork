@@ -66,6 +66,15 @@ void WindowController::tickSecond(HWND hwnd) {
     // 状态页每 3 秒刷新账号卡与今日请求计数
     bool visible = IsWindowVisible(hwnd) && !IsIconic(hwnd);
     unsigned tick = statusTick_++; // 所有页面共享真实秒数，不能只在状态页递增。
+    // TRAE 审核徽章：每 2 秒探测一次对方是否重启了 Trae，状态变化才重绘页头那一小块（开销极小）
+    if (visible && activePage_ == PAGE_STATUS && pageStatus_ && (tick % 2 == 0)) {
+        int cur = auditNeedRestart() ? 1 : 0;
+        if (cur != lastAuditNeedRestart_) {
+            lastAuditNeedRestart_ = cur;
+            RECT badge = physRect(pageStatus_, 485, 24, 410, 38);
+            InvalidateRect(pageStatus_, &badge, FALSE);
+        }
+    }
     if (visible && activePage_ == PAGE_STATUS && (tick % 3 == 0))
         refreshStatusPage(hwnd);
     // 模型目录后台刷新完成后，若正停在运行总览则热填充（保留当前选中）

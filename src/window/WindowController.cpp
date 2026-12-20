@@ -63,6 +63,8 @@ HWND WindowController::pageHwnd(int page) {
     case PAGE_STATUS: return pageStatus_;
     case PAGE_SETTINGS: return pageSettings_;
     case PAGE_CREDENTIALS: return pageCredentials_;
+    case PAGE_ABOUT: return pageAbout_;
+    case PAGE_CHAT: return pageChat_;
     default: return pageUsage_;
     }
 }
@@ -98,6 +100,7 @@ void WindowController::registerClasses() {
     pageClass.hInstance = instance;
     pageClass.hCursor = LoadCursorW(nullptr, IDC_ARROW);
     pageClass.hbrBackground = brCanvas_;
+    pageClass.style = CS_DBLCLKS; // 让对话页收到 WM_LBUTTONDBLCLK（双击气泡弹出可选中文本框）
     pageClass.lpszClassName = L"TraeRelayPage";
     RegisterClassExW(&pageClass);
     WNDCLASSEXW mainClass{};

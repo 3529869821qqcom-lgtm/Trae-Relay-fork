@@ -68,6 +68,7 @@ void Config::applyJson(const Json& j) {
     if (st && st->isObject()) {
         autoStart = st->get("autoStart", Json(autoStart)).asBool(autoStart);
         startMinimizedToTray = st->get("startMinimizedToTray", Json(startMinimizedToTray)).asBool(startMinimizedToTray);
+        showWindowOnStart = st->get("showWindowOnStart", Json(showWindowOnStart)).asBool(showWindowOnStart);
         minimizeToTrayOnClose = st->get("minimizeToTrayOnClose", Json(minimizeToTrayOnClose)).asBool(minimizeToTrayOnClose);
         trayClickAction = st->get("trayClickAction", Json(trayClickAction)).asString();
         singleInstance = st->get("singleInstance", Json(singleInstance)).asBool(singleInstance);
@@ -90,6 +91,8 @@ void Config::applyJson(const Json& j) {
         defaultStream = d->get("stream", Json(defaultStream)).asBool(defaultStream);
         autoContinue = d->get("autoContinue", Json(autoContinue)).asBool(autoContinue);
         maxAutoContinue = (int)d->get("maxAutoContinue", Json(maxAutoContinue)).asInt(maxAutoContinue);
+        const Json* sm = d->find("selectedModel");
+        if (sm && sm->isString()) selectedModel = sm->asString();
     }
     const Json* rs = j.find("responses");
     if (rs && rs->isObject()) {
@@ -231,6 +234,7 @@ Json Config::toJson() const {
     Json su = j.find("startup") && j.find("startup")->isObject() ? *j.find("startup") : Json::object();
     su.set("autoStart", Json(autoStart));
     su.set("startMinimizedToTray", Json(startMinimizedToTray));
+    su.set("showWindowOnStart", Json(showWindowOnStart));
     su.set("minimizeToTrayOnClose", Json(minimizeToTrayOnClose));
     su.set("trayClickAction", Json(trayClickAction));
     su.set("singleInstance", Json(singleInstance));
@@ -250,6 +254,8 @@ Json Config::toJson() const {
     d.set("stream", Json(defaultStream));
     d.set("autoContinue", Json(autoContinue));
     d.set("maxAutoContinue", Json(maxAutoContinue));
+    if (!selectedModel.empty()) d.set("selectedModel", Json(selectedModel));
+    else if (d.find("selectedModel")) d.erase("selectedModel");
     j.set("defaults", d);
 
     Json rs = j.find("responses") && j.find("responses")->isObject() ? *j.find("responses") : Json::object();

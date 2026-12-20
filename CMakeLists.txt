@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(TraeRelay VERSION 0.23.0 LANGUAGES CXX)
+project(TraeRelay VERSION 0.21.0 LANGUAGES CXX)
 
 set(SRC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 set(INC ${CMAKE_CURRENT_SOURCE_DIR}/include)
@@ -20,6 +20,7 @@ set(TRAE_SOURCES
     ${SRC}/app/Config.cpp
     ${SRC}/app/Service.cpp
     ${SRC}/window/MainWindow.cpp
+    ${SRC}/window/AboutPage.cpp
     ${SRC}/window/ModelsPage.cpp
     ${SRC}/window/SettingsPage.cpp
     ${SRC}/window/StatusPage.cpp
@@ -31,6 +32,7 @@ set(TRAE_SOURCES
     ${SRC}/window/WindowSnapshot.cpp
     ${SRC}/window/WindowTasks.cpp
     ${SRC}/window/WindowTray.cpp
+    ${SRC}/window/StatusOverlay.cpp
     ${SRC}/ui/Dpi.cpp
     ${SRC}/ui/UiControls.cpp
     ${SRC}/ui/UiDrawing.cpp
@@ -41,10 +43,14 @@ set(TRAE_SOURCES
     ${SRC}/accounts/AccountPool.cpp
     ${SRC}/accounts/Storage.cpp
     ${SRC}/accounts/Credentials.cpp
-    ${SRC}/accounts/RequestDevice.cpp
     ${SRC}/accounts/WebLogin.cpp
+    ${SRC}/accounts/RequestDevice.cpp
     ${SRC}/accounts/Saas.cpp
+    ${SRC}/accounts/CheckLogin.cpp
+    ${SRC}/accounts/DeviceIdentity.cpp
+    ${SRC}/accounts/SessionPark.cpp
     ${SRC}/window/CredentialsPage.cpp
+    ${SRC}/window/ChatPage.cpp
     ${SRC}/accounts/TokenRefresh.cpp
     ${SRC}/upstream/ModelCatalog.cpp
     ${SRC}/upstream/Upstream.cpp

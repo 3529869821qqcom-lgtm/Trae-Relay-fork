@@ -16,10 +16,10 @@ void WindowController::trayAdd(HWND hwnd) {
     nid_.cbSize = sizeof(nid_);
     nid_.hWnd = hwnd;
     nid_.uID = 1;
-    nid_.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+    nid_.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP | NIF_SHOWTIP;  // VERSION_4 需 SHOWTIP 才显示悬停文字
     nid_.uCallbackMessage = WM_APP_TRAY;
     nid_.hIcon = appIcon();
-    wcscpy_s(nid_.szTip, L"Trae Relay");
+    wcscpy_s(nid_.szTip, L"TraeRelay");
     Shell_NotifyIconW(NIM_ADD, &nid_);
     nid_.uVersion = NOTIFYICON_VERSION_4;
     Shell_NotifyIconW(NIM_SETVERSION, &nid_);

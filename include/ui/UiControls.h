@@ -24,6 +24,7 @@ inline constexpr int IDC_BTN_PAGE_NEXT = 1402;
 inline constexpr int IDC_PAGER_SLOT0 = 1410; // 页码槽 ×7（1410..1416）
 // Model settings in overview
 inline constexpr int IDC_CB_MODEL = 1200;
+inline constexpr int IDC_BTN_COPYMODEL = 1204;
 inline constexpr int IDC_BTN_EFF0 = 1201;
 inline constexpr int IDC_BTN_EFF1 = 1202;
 inline constexpr int IDC_BTN_EFF2 = 1203;
@@ -39,7 +40,18 @@ inline constexpr int IDC_CHK_CHECKIN = 1306;
 inline constexpr int IDC_ED_HOUR = 1307;
 inline constexpr int IDC_CHK_LOGGING = 1308;
 inline constexpr int IDC_ED_MINUTE = 1311;
+inline constexpr int IDC_BTN_ELEV_HELP = 1312; // 升权状态说明问号
+inline constexpr int IDC_CHK_AUTOMIN = 1313;  // 打开时自动缩到托盘
 inline constexpr int IDC_NAV_CREDENTIALS = 1005;
+inline constexpr int IDC_NAV_ABOUT = 1006;
+inline constexpr int IDC_NAV_CHAT = 1007;
+// Chat page controls
+inline constexpr int IDC_CHAT_LOG = 1600;      // 只读多行：消息记录
+inline constexpr int IDC_CHAT_INPUT = 1601;    // 多行输入
+inline constexpr int IDC_CHAT_SEND = 1602;     // 发送按钮
+inline constexpr int IDC_CHAT_CLEAR = 1603;    // 清空当前对话
+inline constexpr int IDC_CHAT_MODEL = 1604;    // 对话模型下拉
+inline constexpr int IDC_CHAT_BUBBLE_BASE = 1700; // 每条消息只读 EDIT 的起始 ID（+索引）
 inline constexpr int IDC_CRED_DEFAULT = 1500, IDC_CRED_WEB = 1501;
 inline constexpr int IDC_CRED_LOAD = 1502, IDC_CRED_LOGIN = 1503, IDC_CRED_REFRESH = 1504;
 inline constexpr int IDC_CRED_PREV = 1505, IDC_CRED_NEXT = 1506;
@@ -47,7 +59,7 @@ inline constexpr int IDC_CRED_SLOT0 = 1510;
 inline constexpr int IDC_CRED_NAME = 3000, IDC_CRED_ENABLE = 3100, IDC_CRED_DELETE = 3200;
 inline constexpr int CRED_PAGE_SIZE = 4;
 inline constexpr int IDC_CRED_AUTOCHECKIN = 3300;
-enum PageIndex { PAGE_STATUS = 0, PAGE_USAGE, PAGE_SETTINGS, PAGE_CREDENTIALS };
+enum PageIndex { PAGE_STATUS = 0, PAGE_USAGE, PAGE_SETTINGS, PAGE_CREDENTIALS, PAGE_ABOUT, PAGE_CHAT };
 
 // ===== 控件描述表 =====
 // 每个控件在此登记身份、字体、所属页及字段外框。
@@ -87,7 +99,7 @@ void placeField(HWND page, int id);
 void invalidateField(HWND page, HWND control);
 void measureControl(HWND parent, MEASUREITEMSTRUCT* measure);
 LRESULT colorControl(UINT message, HDC dc, HWND control, HBRUSH canvas, HBRUSH surface);
-void drawOwnerCombo(const DRAWITEMSTRUCT* item);
+void drawOwnerCombo(const DRAWITEMSTRUCT* item, const std::wstring& appliedModel);
 // 纯视觉状态：渲染器不读取页码、配置、服务或全局控件状态。
 struct ButtonState { bool selected = false; bool checked = false; };
 void drawOwnerButton(const DRAWITEMSTRUCT* item, ButtonState state);

@@ -1,5 +1,6 @@
 // Http.cpp - WinHTTP 实现（系统级 schannel TLS，chunked 自动解码，稳健可靠）
 #include "common/Http.h"
+#include "common/Log.h"
 #include "Version.h"
 #include <windows.h>
 #include <winhttp.h>
@@ -104,11 +105,15 @@ struct WinHttpCtx {
                                WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
         if (!hSession) { err = networkError("初始化", GetLastError()); return false; }
         // IPv6 连接不通时，快速回退到 IPv4。
+        // 兼容补丁：WINHTTP_OPTION_IPV6_FAST_FALLBACK 在 Win10 1809 的 winhttp.dll
+        // 上不受支持，会返回 12009（ERROR_WINHTTP_INVALID_OPTION）。这只是一个
+        // 连接优化选项，失败不影响连通性；旧行为直接 return false 导致所有请求
+        // 在此中断（/v1/models 为空）。改为仅记日志后继续。
         BOOL fastFallback = TRUE;
         if (!WinHttpSetOption(hSession, WINHTTP_OPTION_IPV6_FAST_FALLBACK,
                              &fastFallback, sizeof(fastFallback))) {
-            err = networkError("启用 IPv6 快速回退", GetLastError());
-            return false;
+            LOG_W("启用 IPv6 快速回退不受系统支持，已忽略并继续: %s",
+                  networkError("启用 IPv6 快速回退", GetLastError()).c_str());
         }
         // 同步短请求必须在发送/等响应头前应用超时，不能沿用流式默认值。
         if (!WinHttpSetTimeouts(hSession,

@@ -27,6 +27,12 @@ constexpr CtrlDef kCtrlDefs[] = {
     { IDC_NAV_STATUS, Ck::NavTab, FTab, PAGE_STATUS },
     { IDC_NAV_USAGE, Ck::NavTab, FTab, PAGE_USAGE },
     { IDC_NAV_SETTINGS, Ck::NavTab, FTab, PAGE_SETTINGS },
+    { IDC_NAV_ABOUT, Ck::NavTab, FTab, PAGE_ABOUT },
+    { IDC_NAV_CHAT, Ck::NavTab, FTab, PAGE_CHAT },
+    { IDC_CHAT_MODEL, Ck::Combo, FValue, PAGE_CHAT },
+    { IDC_CHAT_INPUT, Ck::Edit, FBody, PAGE_CHAT },
+    { IDC_CHAT_SEND, Ck::PrimaryBtn, FBody, PAGE_CHAT },
+    { IDC_CHAT_CLEAR, Ck::Btn, FBody, PAGE_CHAT },
     { IDC_ED_BASEURL, Ck::Edit, FValue, PAGE_STATUS, baseUrlBox },
     { IDC_ED_APIKEY, Ck::Edit, FValue, PAGE_STATUS, apiKeyBox },
     { IDC_BTN_COPYURL, Ck::Btn, FBody, PAGE_STATUS, nullptr, ButtonIcon::Copy },
@@ -37,6 +43,7 @@ constexpr CtrlDef kCtrlDefs[] = {
     { IDC_BTN_CREDITS, Ck::Btn, FBody, PAGE_STATUS },
     { IDC_BTN_CHECKIN, Ck::PrimaryBtn, FBody, PAGE_STATUS },
     { IDC_CB_MODEL, Ck::Combo, FValue, PAGE_STATUS, modelComboBox },
+    { IDC_BTN_COPYMODEL, Ck::Btn, FBody, PAGE_STATUS, nullptr, ButtonIcon::Copy },
     { IDC_BTN_EFF0, Ck::EffortBtn, FBody, PAGE_STATUS },
     { IDC_BTN_EFF1, Ck::EffortBtn, FBody, PAGE_STATUS },
     { IDC_BTN_EFF2, Ck::EffortBtn, FBody, PAGE_STATUS },
@@ -51,6 +58,8 @@ constexpr CtrlDef kCtrlDefs[] = {
     { IDC_ED_HOUR, Ck::Edit, FValue, PAGE_SETTINGS, hourBox },
     { IDC_ED_MINUTE, Ck::Edit, FValue, PAGE_SETTINGS, minuteBox },
     { IDC_CHK_LOGGING, Ck::Check, FBody, PAGE_SETTINGS },
+    { IDC_BTN_ELEV_HELP, Ck::Btn, FSmall, PAGE_STATUS },
+    { IDC_CHK_AUTOMIN, Ck::Check, FBody, PAGE_SETTINGS },
     { IDC_BTN_PAGE_PREV, Ck::PagerBtn, FBody, PAGE_USAGE },
     { IDC_BTN_PAGE_NEXT, Ck::PagerBtn, FBody, PAGE_USAGE },
     { IDC_PAGER_SLOT0, Ck::PagerSlot, FBody, PAGE_USAGE },
@@ -118,7 +127,16 @@ void measureControl(HWND parent, MEASUREITEMSTRUCT* measure) {
     if (measure->CtlType == ODT_COMBOBOX) measure->itemHeight = s(parent, FieldMetrics::comboItemHeight);
 }
 
-LRESULT colorControl(UINT, HDC dc, HWND, HBRUSH, HBRUSH surface) {
+LRESULT colorControl(UINT msg, HDC dc, HWND control, HBRUSH, HBRUSH surface) {
+    // 对话气泡的只读 EDIT：透明背景叠在自绘气泡上，文字可选中/双击/复制。
+    if (control) {
+        int id = GetDlgCtrlID(control);
+        if (id >= IDC_CHAT_BUBBLE_BASE && id < IDC_CHAT_BUBBLE_BASE + 512) {
+            SetBkMode(dc, TRANSPARENT);
+            SetTextColor(dc, C_TEXT);
+            return reinterpret_cast<LRESULT>(GetStockObject(NULL_BRUSH));
+        }
+    }
     SetBkColor(dc, C_SURFACE);
     SetTextColor(dc, C_TEXT);
     return reinterpret_cast<LRESULT>(surface);
@@ -270,14 +288,43 @@ void paintField(Canvas& canvas, HWND page, int id) {
     canvas.roundRect(box, 3, C_SURFACE, GetFocus() == GetDlgItem(page, id) ? C_ACCENT : C_BORDER);
 }
 
-void drawOwnerCombo(const DRAWITEMSTRUCT* item) {
+void drawOwnerCombo(const DRAWITEMSTRUCT* item, const std::wstring& appliedModel) {
     if (!item || item->itemID == static_cast<UINT>(-1)) return;
     bool selected = (item->itemState & ODS_SELECTED) != 0;
     Canvas canvas(item->hwndItem, item->hDC, item->rcItem, selected ? C_ACCENT_SOFT : C_SURFACE);
     R box = boundsFor(item->hwndItem, item->rcItem);
-    comboLabel(item->hwndItem, canvas, static_cast<int>(item->itemID),
+
+    // 取该项文字（形如 deepseek-v4.1-flash   ·   0.06x...）
+    std::wstring text;
+    int index = static_cast<int>(item->itemID);
+    LRESULT length = SendMessageW(item->hwndItem, CB_GETLBTEXTLEN, index, 0);
+    if (index >= 0 && length != CB_ERR) {
+        text.resize(static_cast<size_t>(length) + 1);
+        SendMessageW(item->hwndItem, CB_GETLBTEXT, index, reinterpret_cast<LPARAM>(text.data()));
+        text.resize(static_cast<size_t>(length));
+    }
+    // 所有模型下拉统一：对钩钉在"当前已应用模型"(appliedModel) 上——与首页行为一致。
+    // 精确匹配：取列表项 " · " 前的模型名并 trim，与 appliedModel 完全相等才画勾。
+    // 这样只有一个勾，不随鼠标高亮/临时选择移动，也不会前缀误匹配(-1214)。
+    std::wstring name = text;
+    size_t sep = name.find(L"·");
+    if (sep != std::wstring::npos) name = name.substr(0, sep);
+    size_t a = name.find_first_not_of(L" \t");
+    size_t b = name.find_last_not_of(L" \t");
+    name = (a == std::wstring::npos) ? std::wstring() : name.substr(a, b - a + 1);
+    bool isApplied = (!appliedModel.empty() && name == appliedModel);
+
+    // 文字保持原样（不再缩进）
+    comboLabel(item->hwndItem, canvas, index,
         {FieldMetrics::comboItemInsetLeft, 0, box.w - FieldMetrics::comboItemInsetLeft - FieldMetrics::comboItemInsetRight, box.h},
         selected ? C_ACCENT_INK : C_TEXT);
+    // 对钩画在文字后面（右侧留白处）
+    if (isApplied) {
+        float y = box.h * 0.5f;
+        float x = static_cast<float>(box.w - FieldMetrics::comboItemInsetRight - 10);
+        Point tick[] = { { x, y }, { x + 3.f, y + 3.f }, { x + 8.f, y - 4.f } };
+        canvas.polyline(tick, 3, selected ? C_ACCENT_INK : C_ACCENT, 2);
+    }
 }
 
 void drawOwnerButton(const DRAWITEMSTRUCT* item, ButtonState state) {

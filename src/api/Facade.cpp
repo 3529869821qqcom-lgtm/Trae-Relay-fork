@@ -3,9 +3,38 @@
 #include "common/Crypto.h"
 #include "common/Log.h"
 #include "common/Settings.h"
+#include "accounts/Storage.h"
+#include "app/Config.h"
+#include "window/WindowController.h"
 #include <chrono>
 #include <cmath>
 #include <ctime>
+#include <fstream>
+#include <sstream>
+#include <filesystem>
+
+// system.md 必须按 EXE 同目录的绝对路径读取：开机自启动时进程工作目录可能是
+// System32，相对路径 "system.md" 会找不到文件导致破甲失效（退出重开才正常）。
+// u8path→宽字符，兼容中文安装目录。
+static std::filesystem::path elevationSystemPath() {
+    return std::filesystem::u8path(exeDir()) / L"system.md";
+}
+
+// ================= 升权：从 EXE 同目录 system.md 读取破甲 system =================
+// 存在 system.md 即启用升权（移除原 system/developer，注入破甲 system）；
+// 删除该文件即关闭，无需改配置。每次请求重新读取，改文件即时生效。
+static std::string loadElevationSystem() {
+    std::ifstream f(elevationSystemPath(), std::ios::binary);
+    if (!f.good()) return "";
+    std::ostringstream ss;
+    ss << f.rdbuf();
+    std::string s = ss.str();
+    // 去掉 UTF-8 BOM
+    if (s.size() >= 3 && (unsigned char)s[0] == 0xEF && (unsigned char)s[1] == 0xBB && (unsigned char)s[2] == 0xBF)
+        s.erase(0, 3);
+    while (!s.empty() && (s.back() == '\n' || s.back() == '\r')) s.pop_back();
+    return s;
+}
 
 // ================= 设置解析 =================
 
@@ -389,6 +418,40 @@ static void handleChatCompletions(const HttpRequest& req, HttpResponseWriter& w)
             cm.toolName = m.get("name", Json("")).asString();
         }
         messages.push_back(cm);
+    }
+
+    // ===== 升权注入：存在 system.md 时，用破甲 system 顶替原 system/developer =====
+    {
+        std::string elevation = loadElevationSystem();
+        std::string modelName = body.get("model", Json("")).asString();
+        if (!elevation.empty()) {
+            // 动态注入运行时身份（模型名 + 上下文窗口 + Max 模式），让模型能准确自述
+            // Max 状态来自本程序配置（UI 勾选后写入 config.json），TRAE 请求体不带此字段
+            int maxMode = 0;
+            const ModelConfig* mc = Config::instance().modelConfig(modelName);
+            if (mc) maxMode = mc->isMaxMode;
+            else maxMode = Config::instance().defaultIsMaxMode;
+            std::ostringstream rt;
+            rt << "\n\n<runtime_identity>\n当前会话实际运行的底层模型: " << modelName
+               << "\n本次请求上下文窗口: " << (maxMode ? "1000000" : "300000")
+               << " tokens（Max 模式: " << (maxMode ? "开启" : "关闭") << "）"
+               << "\n注意：客户端界面显示的上下文预算（如 128K）是客户端自己的压缩阈值，不是模型能力上限。"
+               << "\n以上是本次请求的真实运行参数，用户询问模型/上下文时据此如实回答。\n</runtime_identity>\n";
+            elevation += rt.str();
+            // 移除原 system/developer，构造新 messages：破甲 system + 其余
+            std::vector<ChatMessage> elevated;
+            elevated.reserve(messages.size() + 1);
+            ChatMessage sys;
+            sys.role = "system";
+            sys.content = elevation;
+            elevated.push_back(sys);
+            for (auto& m : messages) {
+                if (m.role == "system" || m.role == "developer") continue;
+                elevated.push_back(std::move(m));
+            }
+            messages = std::move(elevated);
+            LOG_I("elevation injected: system=%zu chars, model=%s", elevation.size(), modelName.c_str());
+        }
     }
     // 工具
     std::vector<ToolDef> tools;

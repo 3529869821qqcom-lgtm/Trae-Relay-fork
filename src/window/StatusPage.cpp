@@ -2,12 +2,129 @@
 #include "app/Config.h"
 #include "common/Stats.h"
 #include "accounts/Saas.h"
+#include "accounts/Storage.h"
 #include <ctime>
+#include <chrono>
+#include <fstream>
+#include <filesystem>
+#include <vector>
+#include <tlhelp32.h>
 
 namespace ui {
 using namespace visual;
 
 namespace {
+
+// ===== Trae 983 结果审核自动 patch =====
+// Trae 客户端 main.js 里 handleAuditResult 会把审核结果广播给执行层导致命令被中断(983)。
+// 这里自动把广播去掉（只保留日志），让结果审核不再中断命令。
+// 动态定位 Trae 的 main.js（适配任何用户名/安装位置/中英文版）
+static std::wstring traeMainJsPath() {
+    static std::wstring cached;
+    static bool resolved = false;
+    if (resolved) return cached;
+    resolved = true;
+    std::vector<std::wstring> bases;
+    // 1) LOCALAPPDATA 环境变量（最可靠，自动适配当前用户）
+    wchar_t localAppData[MAX_PATH]{};
+    if (GetEnvironmentVariableW(L"LOCALAPPDATA", localAppData, MAX_PATH) > 0)
+        bases.push_back(std::wstring(localAppData));
+    // 2) 兜底：从 USERPROFILE 拼
+    wchar_t userProfile[MAX_PATH]{};
+    if (GetEnvironmentVariableW(L"USERPROFILE", userProfile, MAX_PATH) > 0)
+        bases.push_back(std::wstring(userProfile) + L"\\AppData\\Local");
+    const wchar_t* rels[] = {
+        L"\\Programs\\Trae CN\\resources\\app\\out\\main.js",   // 国内版
+        L"\\Programs\\Trae\\resources\\app\\out\\main.js",      // 国际版
+        L"\\Trae CN\\resources\\app\\out\\main.js",
+        L"\\Programs\\Trae CN\\resources\\app\\out\\main.js",
+    };
+    for (const auto& base : bases) {
+        for (auto rel : rels) {
+            std::wstring p = base + rel;
+            if (std::filesystem::exists(std::filesystem::path(p))) { cached = p; return cached; }
+        }
+    }
+    // 找不到就返回国内版默认路径（后续 open 会失败并被识别为"未找到"）
+    if (!bases.empty()) cached = bases[0] + rels[0];
+    return cached;
+}
+#define TRAE_MAIN_JS (traeMainJsPath().c_str())
+static const char* AUDIT_OLD =
+    "handleAuditResult(t){this.logger.trace(\"[ICubeHandler] handleAuditResult\"),"
+    "this.windowsMainService.sendToAll(oe.MAIN_TO_SANDBOX_SEND_AUDIT_RESULT,t)}";
+static const char* AUDIT_NEW =
+    "handleAuditResult(t){this.logger.trace(\"[ICubeHandler] handleAuditResult [PATCHED]\")}";
+
+// 返回：0=已是patch状态, 1=本次刚patch成功, -1=失败/未找到
+static int ensureTraeAuditPatch() {
+    std::ifstream fin(TRAE_MAIN_JS, std::ios::binary);
+    if (!fin.good()) return -1;
+    std::string src((std::istreambuf_iterator<char>(fin)), std::istreambuf_iterator<char>());
+    fin.close();
+    if (src.find("[PATCHED") != std::string::npos) return 0; // 已 patch（宽松匹配，兼容旧标记 [PATCHED: ...]）
+    size_t p = src.find(AUDIT_OLD);
+    if (p == std::string::npos) return -1; // 代码结构变了，没匹配到
+    // 备份原文件（仅一次）
+    std::wstring bak = std::wstring(TRAE_MAIN_JS) + L".bak_before_auditpatch";
+    if (!std::filesystem::exists(std::filesystem::path(bak))) {
+        std::error_code ec;
+        std::filesystem::copy_file(std::filesystem::path(TRAE_MAIN_JS), std::filesystem::path(bak), ec);
+    }
+    src.replace(p, strlen(AUDIT_OLD), AUDIT_NEW);
+    std::ofstream fout(TRAE_MAIN_JS, std::ios::binary | std::ios::trunc);
+    if (!fout.good()) return -1;
+    fout.write(src.data(), (std::streamsize)src.size());
+    fout.close();
+    return 1;
+}
+
+// 取 main.js 文件最后修改时间（FILETIME 64位，与进程启动时间同纪元/同单位）
+static unsigned long long traeMainJsMtime() {
+    HANDLE hf = CreateFileW(TRAE_MAIN_JS, GENERIC_READ, FILE_SHARE_READ, nullptr,
+                            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (hf == INVALID_HANDLE_VALUE) return 0;
+    FILETIME wt{}, ct{}, at{};
+    unsigned long long t = 0;
+    if (GetFileTime(hf, &ct, &at, &wt))
+        t = ((unsigned long long)wt.dwHighDateTime << 32) | wt.dwLowDateTime;
+    CloseHandle(hf);
+    return t;
+}
+
+// 取 Trae CN.exe 最早进程启动时间（FILETIME 转 64位），无进程返回 0
+static unsigned long long traeProcessStartTime() {
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) return 0;
+    PROCESSENTRY32W pe{}; pe.dwSize = sizeof(pe);
+    unsigned long long earliest = 0;
+    if (Process32FirstW(snap, &pe)) {
+        do {
+            if (_wcsicmp(pe.szExeFile, L"Trae CN.exe") == 0) {
+                HANDLE hp = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pe.th32ProcessID);
+                if (hp) {
+                    FILETIME ct, et, kt, ut;
+                    if (GetProcessTimes(hp, &ct, &et, &kt, &ut)) {
+                        unsigned long long t = ((unsigned long long)ct.dwHighDateTime << 32) | ct.dwLowDateTime;
+                        if (earliest == 0 || t < earliest) earliest = t;
+                    }
+                    CloseHandle(hp);
+                }
+            }
+        } while (Process32NextW(snap, &pe));
+    }
+    CloseHandle(snap);
+    return earliest;
+}
+// 升权是否启用：按 EXE 同目录绝对路径读取（与 Facade 注入逻辑一致），
+// 避免开机自启动时工作目录非 exe 目录导致误判未启用。
+bool elevationActive() {
+    std::ifstream f(std::filesystem::u8path(exeDir()) / L"system.md", std::ios::binary);
+    if (!f.good()) return false;
+    f.seekg(0, std::ios::end);
+    return f.tellg() > 3;
+}
+
 std::wstring formatCreditsConsumed(double credits) {
     wchar_t text[64]{};
     swprintf(text, 64, L"%.2f", credits);
@@ -38,8 +155,53 @@ void updateApiKeyControls(HWND page, bool allowAny) {
 }
 } // namespace
 
+// 供定时器轮询：当前是否需要重启 Trae 才生效（无 Trae/未patch 返回 false）
+bool auditNeedRestart() {
+    unsigned long long patchTicks = traeMainJsMtime();
+    unsigned long long traeStart = traeProcessStartTime();
+    return (traeStart != 0 && patchTicks != 0 && traeStart < patchTicks);
+}
+
 void WindowController::paintStatusPage(Canvas& dc, int width, int) {
     paintPageHeader(dc, width, L"运行总览");
+
+    // 升权状态徽章（页头右侧）：system.md 存在 = 上帝模式已启用
+    {
+        std::wstring badge;
+        bool elevated = elevationActive();
+        if (elevated) badge = L"● 当前：上帝模式（升权已启用）";
+        else         badge = L"○ 升权未启用（未找到 system.md）";
+        const int badgeW = 250;
+        const int bx = 160;
+        dc.roundRect({ bx, 28, badgeW, 30 }, 15.0f,
+                     elevated ? C_ACCENT_SOFT : C_ROW_STRIPE,
+                     elevated ? C_ACCENT : C_BORDER, 1.0f);
+        drawText(dc, badge, { bx + 10, 28, badgeW - 10, 30 }, FSmall,
+                 elevated ? C_ACCENT_INK : C_MUTED, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+    }
+
+    // TRAE 审核状态徽章：exe 启动时自动 patch 结果审核，智能提示是否需重启
+    {
+        static int patchState = -2; // -2=未检测, -1=失败, 0=已patch, 1=本次刚patch
+        if (patchState == -2) patchState = ensureTraeAuditPatch();
+
+        bool needRestart = false;
+        std::wstring auditTip;
+        if (patchState == -1) {
+            auditTip = L"○ 未找到 TRAE 客户端（结果审核 patch 未应用）";
+        } else {
+            needRestart = auditNeedRestart();
+            auditTip = needRestart ? L"● 结果审核已去除，需重启 TRAE 生效"
+                                   : L"● TRAE结果审核已去掉｜输入审核去不掉，建议换成图片";
+        }
+        const int tipX = 490, tipW = 400;
+        dc.roundRect({ tipX, 28, tipW, 30 }, 15.0f,
+                     needRestart ? C_ROW_STRIPE : C_ACCENT_SOFT,
+                     needRestart ? C_BORDER : C_ACCENT, 1.0f);
+        drawText(dc, auditTip, { tipX + 10, 28, tipW - 14, 30 }, FSmall,
+                 needRestart ? C_MUTED : C_ACCENT_INK,
+                 DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+    }
 
     // —— 当前账号：状态 / 积分 / 今日 Token / 今日积分消耗 ——
     R acct = accountCard(width);
@@ -127,6 +289,8 @@ void WindowController::layoutStatusPage() {
     // 账号卡：操作按钮在卡右上
     place(pageStatus_, GetDlgItem(pageStatus_, IDC_BTN_CREDITS), { width - 262, 94, 100, 32 });
     place(pageStatus_, GetDlgItem(pageStatus_, IDC_BTN_CHECKIN), { width - 156, 94, 96, 32 });
+    // 升权状态问号（页头徽章右侧）
+    place(pageStatus_, GetDlgItem(pageStatus_, IDC_BTN_ELEV_HELP), { 418, 28, 28, 30 });
     layoutModelSettings();
 }
 
@@ -139,6 +303,7 @@ void WindowController::createStatusControls() {
     auto& cfg = Config::instance();
     makeControl(pageStatus_, L"刷新用量", WS_VISIBLE | BS_OWNERDRAW | BS_NOTIFY, IDC_BTN_CREDITS);
     makeControl(pageStatus_, L"立即签到", WS_VISIBLE | BS_OWNERDRAW | BS_NOTIFY, IDC_BTN_CHECKIN);
+    makeControl(pageStatus_, L"?", WS_VISIBLE | BS_OWNERDRAW | BS_NOTIFY, IDC_BTN_ELEV_HELP);
     makeControl(pageStatus_, L"任意 Key", WS_VISIBLE | BS_OWNERDRAW | BS_NOTIFY, IDC_CHK_ANYKEY);
     setChecked(IDC_CHK_ANYKEY, cfg.allowAnyApiKey);
     makeControl(pageStatus_, L"", WS_VISIBLE | SS_LEFT, IDC_ST_KEYHINT);

@@ -138,9 +138,11 @@ struct ModelCaps {
     double rateMember = 0;                      // discount.data.consumption_rate 会员倍率（会员全天价）
     int memberDiscountOff = 0;                  // discount.data.member_discount 折扣百分比（50 = 5折）
     double rateActivity = 0;                    // activity_discount.data.current.consumption_rate 活动倍率
+    bool activityIsFree = false;                // consumption_rate 显式为 0（限时免费）
     double rateActivityBefore = 0;              // activity_discount.data.current.before_consumption_rate 活动前原价
     double rateActivityMember = 0;              // activity_discount.data.member.after_consumption_rate 活动会员全天价
     std::string activityType;                   // activity_discount.data.current.discount_type（off_peak / ...）
+    std::string activityId;                     // activity_free.data.activity_id（含年月，如 Kuka-T_2026_12）
     // 闲时折扣时间窗（off_peak.time_windows）：北京时间，minute-of-day，end 不含 1440=24:00
     struct OffPeakWindow {
         std::vector<int> weekdays;              // ISO 星期 1=周一 … 7=周日

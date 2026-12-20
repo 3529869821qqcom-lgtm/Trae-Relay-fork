@@ -86,9 +86,10 @@ RateView modelRateView(const ModelCaps& c, int payIdentity) {
     v.memberOffPercent = c.memberDiscountOff;
     v.effective = v.original;
     // 活动价（activity_discount）
-    if (c.rateActivity > 0) {
+    if (c.rateActivity > 0 || c.activityIsFree) {
         bool offPeakKind = !c.offPeakWindows.empty() || c.activityType == "off_peak";
-        const char* tag = c.activityType == "limited"  ? "限时折扣"
+        const char* tag = c.activityIsFree          ? "限时免费"
+                          : c.activityType == "limited"  ? "限时折扣"
                           : c.activityType == "subsidy" ? "专属补贴"
                           : offPeakKind                ? "闲时折扣"
                                                          : "专属补贴";
@@ -106,24 +107,28 @@ RateView modelRateView(const ModelCaps& c, int payIdentity) {
                 }
             }
             if (v.member) {
-                // 会员全天享活动会员价（官方文案"会员专享x折"）
-                candidate = c.rateActivityMember > 0 ? c.rateActivityMember : c.rateActivity;
-            } else if (v.inOffPeak) {
-                candidate = c.rateActivity; // 非会员仅闲时窗口内（官方文案"非会员用户仅空闲时段x折"）
+                // 会员全天享活动会员价（官方文案"会员专享x折"）；免费模型会员也免费
+                candidate = c.activityIsFree ? 0
+                          : c.rateActivityMember > 0 ? c.rateActivityMember : c.rateActivity;
+            } else if (v.inOffPeak || c.activityIsFree) {
+                candidate = c.rateActivity; // 非会员仅闲时窗口内；免费模型全员免费
             }
         } else {
             // 补贴/限时类：全员现行价，会员再降至活动会员价（turbo 0.2→会员 0.1）
             candidate = c.rateActivity;
-            if (v.member && c.rateActivityMember > 0 && c.rateActivityMember < candidate)
+            if (!c.activityIsFree && v.member && c.rateActivityMember > 0 && c.rateActivityMember < candidate)
                 candidate = c.rateActivityMember;
         }
-        if (candidate > 0 && (v.effective <= 0 || candidate < v.effective)) {
+        // 免费（candidate==0）也要生效：用 hasCandidate 区分"无有效候选"和"免费"
+        bool hasCandidate = c.activityIsFree || candidate > 0;
+        if (hasCandidate && (c.activityIsFree || v.effective <= 0 || candidate < v.effective)) {
             v.effective = candidate;
             v.activityTag = tag;
         }
     }
     // 会员全天价（discount.member_discount，glm 系）；若比活动价更低则以会员价为准
-    if (v.member && c.rateMember > 0 && (v.effective <= 0 || c.rateMember < v.effective)) {
+    // 限时免费优先级最高，任何会员价都不能覆盖它
+    if (!c.activityIsFree && v.member && c.rateMember > 0 && (v.effective <= 0 || c.rateMember < v.effective)) {
         v.effective = c.rateMember;
         v.activityTag = nullptr; // 走会员价标注，不占活动标签
     }

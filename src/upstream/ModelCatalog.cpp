@@ -1,6 +1,8 @@
 // ModelCatalog.cpp - 模型配置表缓存（get_detail_param 主目录）
 #include "upstream/ModelCatalog.h"
 #include "accounts/AccountPool.h"
+#include "accounts/Credentials.h"
+#include "accounts/Storage.h"
 #include "common/Log.h"
 #include "common/Settings.h"
 #include "upstream/Upstream.h"
@@ -166,6 +168,19 @@ static void capsFromModelJson(const Json& m, ModelCaps& c) {
                     }
                 }
             }
+            // 限时免费：activity_free.enable=true（如 Kuka-T），rate 通常为 0
+            const Json* af = dccObj.find("activity_free");
+            if (af && af->isObject()) {
+                const Json* afEnable = af->find("enable");
+                if (afEnable && afEnable->isBool() && afEnable->asBool()) {
+                    c.activityIsFree = true;
+                    c.activityType = "free";
+                    c.rateActivity = 0;
+                    const Json* afData = af->find("data");
+                    if (afData && afData->isObject())
+                        c.activityId = afData->get("activity_id", Json("")).asString();
+                }
+            }
             const Json* ad = dccObj.find("activity_discount");
             if (ad && ad->isObject()) {
                 const Json* add = ad->find("data");
@@ -173,8 +188,12 @@ static void capsFromModelJson(const Json& m, ModelCaps& c) {
                     const Json* cur = add->find("current");
                     if (cur && cur->isObject()) {
                         double r = num(cur->find("consumption_rate"));
-                        if (r > 0) {
+                        // 限时免费：consumption_rate = 0，也要记录活动类型（否则标签丢失）
+                        const Json* rateField = cur->find("consumption_rate");
+                        bool hasRate = rateField && !rateField->isNull();
+                        if (hasRate && r >= 0) {
                             c.rateActivity = r;
+                            c.activityIsFree = (r == 0);
                             std::string dt = cur->get("discount_type", Json("")).asString();
                             if (!dt.empty()) c.activityType = dt;
                         }
@@ -356,11 +375,156 @@ static void mergeCaps(ModelCaps& dst, const ModelCaps& src) {
     if (dst.rateActivityBefore == 0.0 && src.rateActivityBefore > 0) dst.rateActivityBefore = src.rateActivityBefore;
     if (dst.rateActivityMember == 0.0 && src.rateActivityMember > 0) dst.rateActivityMember = src.rateActivityMember;
     if (dst.activityType.empty() && !src.activityType.empty()) dst.activityType = src.activityType;
+    if (!dst.activityIsFree && src.activityIsFree) {
+        dst.activityIsFree = true;
+        dst.activityId = src.activityId;
+    }
     if (dst.offPeakWindows.empty() && !src.offPeakWindows.empty()) dst.offPeakWindows = src.offPeakWindows;
 }
 
 static std::string catalogAccountKey(const Account& a) {
     return a.auth.credentialId + "|" + a.auth.credentialGeneration + "|" + a.auth.userId + "|" + a.auth.tenantId;
+}
+
+// ===== 模型表磁盘缓存（stale-while-revalidate）=====
+// 启动先读本地快照秒显下拉框，后台再异步刷新覆盖。缓存文件放 exe 同目录，
+// 以账号指纹为键：换账号时旧快照不复用，避免显示错账号的倍率。
+#include <fstream>
+#include <filesystem>
+
+// exeDir() 返回 UTF-8；中文用户名/目录必须用 u8path→宽字符，否则 ofstream 按
+// ANSI 解释路径会失败（Credentials.cpp 同样处理）。
+static std::filesystem::path modelCachePath() {
+    return std::filesystem::u8path(exeDir()) / L"model_cache.json";
+}
+
+static Json capsToJson(const ModelCaps& c) {
+    Json j = Json::object();
+    j.set("configName", Json(c.configName));
+    j.set("modelName", Json(c.modelName));
+    j.set("displayName", Json(c.displayName));
+    j.set("configSource", Json(c.configSource));
+    j.set("provider", Json(c.provider));
+    j.set("isPreset", Json(c.isPreset));
+    j.set("maxMode", Json(c.maxMode));
+    j.set("cwDefault", Json((int64_t)c.cwDefault));
+    Json cw = Json::array(); for (auto v : c.cwMax) cw.push_back(Json((int64_t)v)); j.set("cwMax", cw);
+    j.set("promptMaxTokens", Json((int64_t)c.promptMaxTokens));
+    j.set("maxTokens", Json((int64_t)c.maxTokens));
+    j.set("maxTurn", Json(c.maxTurn));
+    j.set("supportThinking", Json(c.supportThinking));
+    Json eo = Json::array(); for (auto& s : c.effortOptions) eo.push_back(Json(s)); j.set("effortOptions", eo);
+    Json ex = Json::array(); for (auto& s : c.effortOptionsExt) ex.push_back(Json(s)); j.set("effortOptionsExt", ex);
+    j.set("effortDefault", Json(c.effortDefault));
+    j.set("present", Json(c.present));
+    j.set("vision", Json(c.vision));
+    j.set("ideChatCapable", Json(c.ideChatCapable));
+    j.set("ideFunction", Json(c.ideFunction));
+    j.set("maxModelName", Json(c.maxModelName));
+    j.set("rateBase", Json(c.rateBase));
+    j.set("rateMember", Json(c.rateMember));
+    j.set("memberDiscountOff", Json(c.memberDiscountOff));
+    j.set("rateActivity", Json(c.rateActivity));
+    j.set("activityIsFree", Json(c.activityIsFree));
+    j.set("rateActivityBefore", Json(c.rateActivityBefore));
+    j.set("rateActivityMember", Json(c.rateActivityMember));
+    j.set("activityType", Json(c.activityType));
+    j.set("activityId", Json(c.activityId));
+    Json wins = Json::array();
+    for (auto& w : c.offPeakWindows) {
+        Json o = Json::object();
+        Json wd = Json::array(); for (int d : w.weekdays) wd.push_back(Json(d)); o.set("weekdays", wd);
+        o.set("startMinute", Json(w.startMinute)); o.set("endMinute", Json(w.endMinute));
+        wins.push_back(o);
+    }
+    j.set("offPeakWindows", wins);
+    return j;
+}
+
+static ModelCaps capsFromJson(const Json& j) {
+    ModelCaps c;
+    auto s = [&](const char* k) { return j.get(k, Json("")).asString(); };
+    auto b = [&](const char* k, bool d) { const Json v = j.get(k, Json(d)); return v.isBool() ? v.asBool() : d; };
+    auto i = [&](const char* k, int64_t d) { return j.get(k, Json(d)).asInt(d); };
+    auto dbl = [&](const char* k, double d) { return j.get(k, Json(d)).asDouble(d); };
+    c.configName = s("configName"); c.modelName = s("modelName"); c.displayName = s("displayName");
+    c.configSource = (int)i("configSource", 1); c.provider = s("provider");
+    c.isPreset = b("isPreset", true); c.maxMode = b("maxMode", false);
+    c.cwDefault = i("cwDefault", 200000);
+    const Json cw = j.get("cwMax", Json::array());
+    for (size_t k = 0; k < cw.size(); ++k) c.cwMax.push_back(cw[k].asInt());
+    c.promptMaxTokens = i("promptMaxTokens", 936000);
+    c.maxTokens = i("maxTokens", 64000);
+    c.maxTurn = (int)i("maxTurn", 500);
+    c.supportThinking = b("supportThinking", false);
+    const Json eo = j.get("effortOptions", Json::array());
+    for (size_t k = 0; k < eo.size(); ++k) if (eo[k].isString()) c.effortOptions.push_back(eo[k].asString());
+    const Json ex = j.get("effortOptionsExt", Json::array());
+    for (size_t k = 0; k < ex.size(); ++k) if (ex[k].isString()) c.effortOptionsExt.push_back(ex[k].asString());
+    c.effortDefault = s("effortDefault");
+    c.present = b("present", false); c.vision = b("vision", false); c.ideChatCapable = b("ideChatCapable", false);
+    c.ideFunction = s("ideFunction"); c.maxModelName = s("maxModelName");
+    c.rateBase = dbl("rateBase", 0); c.rateMember = dbl("rateMember", 0);
+    c.memberDiscountOff = (int)i("memberDiscountOff", 0);
+    c.rateActivity = dbl("rateActivity", 0); c.activityIsFree = b("activityIsFree", false);
+    c.rateActivityBefore = dbl("rateActivityBefore", 0); c.rateActivityMember = dbl("rateActivityMember", 0);
+    c.activityType = s("activityType"); c.activityId = s("activityId");
+    const Json wins = j.get("offPeakWindows", Json::array());
+    for (size_t k = 0; k < wins.size(); ++k) {
+        ModelCaps::OffPeakWindow w;
+        const Json wd = wins[k].get("weekdays", Json::array());
+        for (size_t q = 0; q < wd.size(); ++q) w.weekdays.push_back((int)wd[q].asInt());
+        w.startMinute = (int)wins[k].get("startMinute", Json(0)).asInt();
+        w.endMinute = (int)wins[k].get("endMinute", Json(0)).asInt();
+        c.offPeakWindows.push_back(w);
+    }
+    return c;
+}
+
+void ModelCatalog::saveCache(const Account& acc) {
+    try {
+        Json root = Json::object();
+        root.set("version", Json(1));
+        root.set("accountKey", Json(catalogAccountKey(acc)));
+        Json arr = Json::array();
+        { std::lock_guard<std::mutex> lk(m_mtx); for (auto& c : m_cache) arr.push_back(capsToJson(c)); }
+        root.set("models", arr);
+        std::ofstream out(modelCachePath(), std::ios::binary | std::ios::trunc);
+        if (!out) { LOG_W("模型表缓存写入失败：无法打开缓存文件"); return; }
+        std::string text = root.dump();
+        out << text;
+        out.flush();
+        LOG_I("模型表缓存已写入：%d 个模型，%d 字节", (int)arr.size(), (int)text.size());
+    } catch (const std::exception& e) { LOG_W("模型表缓存写入异常：%s", e.what()); }
+      catch (...) { LOG_W("模型表缓存写入异常：未知"); }
+}
+
+bool ModelCatalog::loadCache(const Account& acc) {
+    try {
+        std::ifstream in(modelCachePath(), std::ios::binary);
+        if (!in) return false;
+        std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        Json root;
+        if (!Json::parse(text, root)) return false;
+        if (root.get("version", Json(0)).asInt() != 1) return false;
+        if (root.get("accountKey", Json("")).asString() != catalogAccountKey(acc)) return false;
+        const Json arr = root.get("models", Json::array());
+        if (arr.empty()) return false;
+        std::vector<ModelCaps> tmp;
+        for (size_t k = 0; k < arr.size(); ++k) {
+            ModelCaps c = capsFromJson(arr[k]);
+            if (!c.configName.empty()) tmp.push_back(c);
+        }
+        if (tmp.empty()) return false;
+        std::lock_guard<std::mutex> lk(m_mtx);
+        m_cache = std::move(tmp);
+        m_accountKey = catalogAccountKey(acc);
+        m_cacheErr.clear();
+        m_everOk.store(true);
+        m_attempted = true;
+        m_version.fetch_add(1);
+        return true;
+    } catch (...) { return false; }
 }
 
 void ModelCatalog::requestRefresh() {
@@ -525,12 +689,49 @@ bool ModelCatalog::refreshOnce(Account& acc, std::string& err) {
         m_version.fetch_add(1);
     }
     LOG_I("模型表已刷新：%d 个模型", modelCount);
+    saveCache(acc);  // 落盘快照，供下次启动秒显
     return true;
 }
 
 std::vector<ModelCaps> ModelCatalog::cached() const {
     std::lock_guard<std::mutex> lk(m_mtx);
     return m_cache;
+}
+
+// 凭据失效自动重发现：模型表加载失败且原因指向账号凭据时，重新从 TRAE
+// 客户端 storage.json 读取当前登录态，覆盖 auth/ 缓存里的旧 token。
+// 只在"默认目录"来源生效（web 登录由自己的 refresh 机制负责），带 60s 防抖，
+// 避免上游短时抖动时反复 discover。返回是否触发了一次重新发现。
+static bool autoRediscoverOnAuthFailure(const std::string& err) {
+    if (credentials::source() != "default") return false;
+    // 只有明确的凭据类失败才重读；纯网络/解析错误交给原有 5 分钟重试。
+    bool authRelated =
+        err.find("凭据") != std::string::npos ||
+        err.find("令牌") != std::string::npos ||
+        err.find("401") != std::string::npos ||
+        err.find("403") != std::string::npos ||
+        err.find("未登录") != std::string::npos ||
+        err.find("未发现可用账号") != std::string::npos ||
+        err.find("账号未登录") != std::string::npos ||
+        err.find("refresh") != std::string::npos;
+    if (!authRelated) return false;
+    static std::chrono::steady_clock::time_point lastTried{};
+    static std::mutex lastMtx;
+    auto now = std::chrono::steady_clock::now();
+    {
+        std::lock_guard<std::mutex> lk(lastMtx);
+        if (lastTried.time_since_epoch().count() != 0 &&
+            std::chrono::duration_cast<std::chrono::seconds>(now - lastTried).count() < 60)
+            return false;
+        lastTried = now;
+    }
+    std::string derr;
+    bool changed = credentials::discover(derr);
+    if (changed)
+        LOG_I("凭据自动重发现：已从 TRAE 重新读取登录凭据，立即重试模型表");
+    else if (!derr.empty())
+        LOG_W("凭据自动重发现未成功：%s", derr.c_str());
+    return changed;
 }
 
 void ModelCatalog::start() {
@@ -548,10 +749,27 @@ void ModelCatalog::start() {
                 err = "未发现可用账号";
             } else {
                 auto acc = accounts.front();
+                // 首次启动先读磁盘快照，让 UI 下拉框立即显示，不等网络。
+                if (!m_everOk.load()) {
+                    if (loadCache(*acc)) {
+                        LOG_I("模型表已从本地缓存加载（后台刷新中）");
+                        std::lock_guard<std::mutex> lk(m_mtx);
+                        m_version.fetch_add(1);
+                        m_wake.notify_all();
+                    }
+                }
                 if (pool.ensureFreshToken(*acc)) ok = refreshOnce(*acc, err);
                 else err = "账号凭据刷新失败";
             }
-            if (!ok) LOG_W("模型表刷新失败：%s；5 分钟后重试", err.c_str());
+            if (!ok) {
+                LOG_W("模型表刷新失败：%s；5 分钟后重试", err.c_str());
+                // 凭据类失败：自动从 TRAE 重新读取登录态并立即重试一轮。
+                if (autoRediscoverOnAuthFailure(err)) {
+                    std::unique_lock<std::mutex> lk(m_mtx);
+                    if (generation != m_generation) continue;  // discover 内 replaceActive 已使 generation 变化
+                    continue;  // 立即再跑一轮，用新凭据加载
+                }
+            }
             std::unique_lock<std::mutex> lk(m_mtx);
             if (generation != m_generation) continue;
             m_cacheErr = err;

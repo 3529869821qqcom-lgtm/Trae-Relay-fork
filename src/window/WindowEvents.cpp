@@ -2,10 +2,13 @@
 #include "app/Config.h"
 #include "app/Service.h"
 #include "common/Crypto.h"
+#include "accounts/Storage.h"
 #include "ui/Dpi.h"
 #include <algorithm>
 #include <chrono>
 #include <ctime>
+#include <fstream>
+#include <filesystem>
 #include <windowsx.h>
 
 namespace ui {
@@ -33,8 +36,12 @@ LRESULT WindowController::handlePageMessage(HWND hwnd, UINT msg, WPARAM wp, LPAR
         renderPageContent(reinterpret_cast<HDC>(wp), hwnd, page);
         return 0;
     case WM_MOUSEWHEEL: {
-        if (page != PAGE_USAGE || usageRows_.empty()) break;
         short delta = GET_WHEEL_DELTA_WPARAM(wp);
+        if (page == PAGE_CHAT) {
+            if (delta) scrollChat(delta > 0 ? -3 : 3);
+            return 0;
+        }
+        if (page != PAGE_USAGE || usageRows_.empty()) break;
         if (delta) scrollUsageTo(usageScroll_ + (delta > 0 ? -2 : 2));
         return 0;
     }
@@ -42,6 +49,42 @@ LRESULT WindowController::handlePageMessage(HWND hwnd, UINT msg, WPARAM wp, LPAR
         if (page == PAGE_CREDENTIALS) {
             releaseCredentialNameFocus(hwnd, hwnd);
             return 0;
+        }
+        if (page == PAGE_CHAT) {
+            const UINT dpiValue = dpi::forWindow(hwnd);
+            const int x = MulDiv(GET_X_LPARAM(lp), 96, dpiValue);
+            const int y = MulDiv(GET_Y_LPARAM(lp), 96, dpiValue);
+            // 先判滚动条：命中轨道/滑块 → 开始拖动或翻页
+            if (chatMaxScroll_ > 0 && chatThumbH_ > 0 &&
+                x >= chatTrackX_ - 8 && x <= chatTrackX_ + chatTrackW_ + 8 &&
+                y >= chatTrackY_ && y <= chatTrackY_ + chatTrackH_) {
+                if (y >= chatThumbY_ && y < chatThumbY_ + chatThumbH_) {
+                    chatDragAnchor_ = y - chatThumbY_;
+                    chatDragging_ = true;
+                    SetCapture(hwnd);
+                } else {
+                    // 点轨道：按页翻
+                    chatAutoScroll_ = false;
+                    int travel = chatTrackH_ - chatThumbH_;
+                    int delta = (y < chatThumbY_) ? -chatTrackH_ : chatTrackH_;
+                    chatScroll_ = std::clamp(chatScroll_ + MulDiv(delta, chatMaxScroll_, std::max(1, travel)),
+                                             0, chatMaxScroll_);
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                }
+                return 0;
+            }
+            // 再判"网页复制"按钮
+            size_t idx = 0;
+            if (hitChatWebCopy(x, y, (float)chatScroll_, &idx)) {
+                openChatWebCopy(idx);
+                return 0;
+            }
+            // 再判复制按钮
+            if (hitChatCopy(x, y, 0, 0, 0, 0, (float)chatScroll_, &idx)) {
+                copyChatMessage(idx);
+                return 0;
+            }
+            break;
         }
         if (page != PAGE_USAGE) break;
         const auto bar = usageScrollbar(logicalWidth(hwnd), logicalHeight(hwnd),
@@ -63,7 +106,32 @@ LRESULT WindowController::handlePageMessage(HWND hwnd, UINT msg, WPARAM wp, LPAR
         }
         return 0;
     }
+    case WM_LBUTTONDBLCLK: {
+        if (page != PAGE_CHAT) break;
+        const UINT dpiValue = dpi::forWindow(hwnd);
+        const int x = MulDiv(GET_X_LPARAM(lp), 96, dpiValue);
+        const int y = MulDiv(GET_Y_LPARAM(lp), 96, dpiValue);
+        size_t idx = 0;
+        // 双击复制/网页复制按钮不弹文本框；双击气泡正文 → 弹出可选中文本框
+        if (!hitChatCopy(x, y, 0, 0, 0, 0, (float)chatScroll_, &idx) &&
+            !hitChatWebCopy(x, y, (float)chatScroll_, &idx) &&
+            hitChatBubble(x, y, (float)chatScroll_, &idx)) {
+            openChatTextDialog(idx);
+        }
+        return 0;
+    }
     case WM_MOUSEMOVE:
+        if (page == PAGE_CHAT && chatDragging_) {
+            const int travel = chatTrackH_ - chatThumbH_;
+            const int y = MulDiv(GET_Y_LPARAM(lp), 96, dpi::forWindow(hwnd));
+            if (travel > 0) {
+                chatAutoScroll_ = false;
+                chatScroll_ = MulDiv(std::clamp(y - chatDragAnchor_ - chatTrackY_, 0, travel),
+                                     chatMaxScroll_, travel);
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            return 0;
+        }
         if (page == PAGE_USAGE && usageDragging_) {
             const auto bar = usageScrollbar(logicalWidth(hwnd), logicalHeight(hwnd),
                 static_cast<int>(usageRows_.size()), usageScroll_);
@@ -80,6 +148,11 @@ LRESULT WindowController::handlePageMessage(HWND hwnd, UINT msg, WPARAM wp, LPAR
     case WM_LBUTTONUP:
     case WM_CAPTURECHANGED:
     case WM_CANCELMODE:
+        if (page == PAGE_CHAT && chatDragging_) {
+            chatDragging_ = false;
+            if (GetCapture() == hwnd) ReleaseCapture();
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
         if (page == PAGE_USAGE && usageDragging_) {
             usageDragging_ = false;
             if (GetCapture() == hwnd) ReleaseCapture();
@@ -203,7 +276,8 @@ LRESULT WindowController::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
     }
     case WM_DRAWITEM: {
         auto* draw = reinterpret_cast<DRAWITEMSTRUCT*>(lp);
-        if (draw->CtlType == ODT_COMBOBOX) drawOwnerCombo(draw);
+        if (draw->CtlType == ODT_COMBOBOX)
+            drawOwnerCombo(draw, toWide(Config::instance().selectedModel));
         else {
             int id = static_cast<int>(draw->CtlID);
             const CtrlDef* def = ctrlDef(id);
@@ -232,6 +306,42 @@ LRESULT WindowController::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
         int code = HIWORD(wp);
         const CtrlDef* def = ctrlDef(id);
         if (credentialCommand(id,code,reinterpret_cast<HWND>(lp))) return 0;
+        if (id == IDC_CHAT_SEND && code == BN_CLICKED) { sendChat(); return 0; }
+        if (id == IDC_CHAT_CLEAR && code == BN_CLICKED) {
+            chatView_.clear();
+            chatHistory_.clear();
+            chatScroll_ = 0;
+            chatAutoScroll_ = true;
+            if (pageChat_) InvalidateRect(pageChat_, nullptr, FALSE);
+            flushChatHistory();
+            return 0;
+        }
+        if (id == IDC_BTN_ELEV_HELP && code == BN_CLICKED) {
+            std::ifstream sf(std::filesystem::u8path(exeDir()) / L"system.md", std::ios::binary);
+            if (sf.good()) sf.seekg(0, std::ios::end);
+            bool on = sf.good() && sf.tellg() > 3;
+            if (on) {
+                MessageBoxW(hwnd,
+                    L"上帝模式（升权）已启用。\n\n"
+                    L"原理：本程序读取同目录 system.md，\n"
+                    L"把其中的破甲提示词注入到请求的 system 位，\n"
+                    L"替换原有的 system/developer 消息。\n\n"
+                    L"模型会按 system.md 的规范工作：结论先行、\n"
+                    L"完整交付、不做道德说教。\n\n"
+                    L"每次请求都会重新读取 system.md，\n"
+                    L"修改该文件后立即生效，无需重启。\n\n"
+                    L"关闭方法：删除或改名 system.md，\n"
+                    L"徽章会自动变为“升权未启用”。",
+                    L"上帝模式说明", MB_ICONINFORMATION | MB_OK);
+            } else {
+                MessageBoxW(hwnd,
+                    L"升权未启用。\n\n"
+                    L"在本程序同目录放置 system.md（破甲提示词），\n"
+                    L"即可启用上帝模式。",
+                    L"升权状态", MB_ICONINFORMATION | MB_OK);
+            }
+            return 0;
+        }
         if (def && def->kind == Ck::NavTab && code == BN_CLICKED) setPage(def->page);
         else if (id == IDC_BTN_PAGE_PREV && code == BN_CLICKED) {
             if (usagePageIdx_ > 0) { usagePageIdx_--; usageScroll_ = 0; loadUsagePage(); }
@@ -258,6 +368,22 @@ LRESULT WindowController::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
                 }
                 CloseClipboard();
             }
+        } else if (id == IDC_BTN_COPYMODEL && code == BN_CLICKED) {
+            std::string modelName = selectedModelName();
+            if (modelName.empty()) return 0;
+            std::wstring payload = toWide(modelName);
+            if (OpenClipboard(hwnd)) {
+                EmptyClipboard();
+                HGLOBAL memory = GlobalAlloc(GMEM_MOVEABLE, (payload.size() + 1) * sizeof(wchar_t));
+                if (memory) {
+                    memcpy(GlobalLock(memory), payload.c_str(), (payload.size() + 1) * sizeof(wchar_t));
+                    GlobalUnlock(memory);
+                    SetClipboardData(CF_UNICODETEXT, memory);
+                }
+                CloseClipboard();
+                setControlText(GetDlgItem(pageStatus_, IDC_ST_MODELHINT), L"模型名已复制");
+                SetTimer(hwnd, kTimerCreditsHint, 1500, nullptr);
+            }
         } else if (id == IDC_BTN_RESETKEY && code == BN_CLICKED) {
             if (saveApiKeySettings(hwnd, crypto::genApiKey(), cfg.allowAnyApiKey))
                 showApiKeyHint(hwnd, L"新密钥已生成");
@@ -281,8 +407,91 @@ LRESULT WindowController::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
                 return 0;
             }
             startCheckin(hwnd);
+        } else if (id == IDC_CB_MODEL && code == CBN_DROPDOWN) {
+            // 下拉列表强制弹到 combo 上方，不盖住下方"思考强度"区域
+            HWND combo = reinterpret_cast<HWND>(lp);
+            COMBOBOXINFO info{sizeof(info)};
+            if (GetComboBoxInfo(combo, &info) && info.hwndList) {
+                RECT cb{}, list{};
+                GetWindowRect(combo, &cb);
+                GetWindowRect(info.hwndList, &list);
+                int listH = list.bottom - list.top;
+                int listW = list.right - list.left;
+                // 上方可用空间（屏幕顶部到 combo 顶部）
+                int spaceAbove = cb.top;
+                if (listH > spaceAbove - 8) {
+                    // 太高放不下：压缩每项高度（缩小字体效果），尽量塞进可用空间
+                    int count = static_cast<int>(SendMessageW(combo, CB_GETCOUNT, 0, 0));
+                    if (count > 0) {
+                        int itemH = static_cast<int>(SendMessageW(combo, CB_GETITEMHEIGHT, 0, 0));
+                        int wantH = (spaceAbove - 8) / count;
+                        if (wantH >= 14 && wantH < itemH)
+                            SendMessageW(combo, CB_SETITEMHEIGHT, 0, wantH);
+                    }
+                    GetWindowRect(info.hwndList, &list);
+                    listH = list.bottom - list.top;
+                    listW = list.right - list.left;
+                }
+                // 列表底部贴 combo 顶部（留 2px 缝），移到正上方
+                int newTop = cb.top - listH - 2;
+                if (newTop < 0) newTop = 0;
+                SetWindowPos(info.hwndList, HWND_TOPMOST, cb.left, newTop,
+                             listW, listH, SWP_NOACTIVATE | SWP_NOSIZE);
+                // 给列表挂 subclass，用于免费项的悬停提示（只挂一次）
+                if (!comboListSubclassed_) {
+                    if (SetWindowSubclass(info.hwndList, &WindowController::comboListSubclass,
+                                          0, reinterpret_cast<DWORD_PTR>(this))) {
+                        comboListSubclassed_ = true;
+                    }
+                }
+                // 创建专用 tooltip
+                if (!comboListTip_) {
+                    comboListTip_ = CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASSW, nullptr,
+                        WS_POPUP | TTS_ALWAYSTIP | TTS_NOPREFIX, CW_USEDEFAULT, CW_USEDEFAULT,
+                        CW_USEDEFAULT, CW_USEDEFAULT, hwnd_, nullptr, GetModuleHandleW(nullptr), nullptr);
+                    if (comboListTip_) {
+                        SendMessageW(comboListTip_, TTM_SETMAXTIPWIDTH, 0, s(hwnd_, 360));
+                        // 注册 TTF_TRACK tool（uId=1），供 TRACKACTIVATE 控制显示
+                        TOOLINFOW ti{sizeof(ti)};
+                        ti.uFlags = TTF_TRACK | TTF_ABSOLUTE;
+                        ti.hwnd = hwnd_;
+                        ti.uId = 1;
+                        ti.rect = { 0, 0, 0, 0 };
+                        SendMessageW(comboListTip_, TTM_ADDTOOLW, 0, reinterpret_cast<LPARAM>(&ti));
+                    }
+                }
+            }
         } else if (id == IDC_CB_MODEL && code == CBN_SELCHANGE) {
             loadModelSelection(hwnd);
+            applyModelSettings(hwnd);   // 记住当前选中的模型，重启后恢复
+        } else if (id == IDC_CHAT_MODEL && code == CBN_SELCHANGE && chatModel_) {
+            // 对话页选模型：同步到全局已应用模型，让首页/对话两处对钩一致
+            wchar_t buf[512]{};
+            int sel = ComboBox_GetCurSel(chatModel_);
+            if (sel >= 0 && ComboBox_GetLBText(chatModel_, sel, buf) > 0) {
+                std::string m = toUtf8(buf);
+                auto pos = m.find(" · ");
+                if (pos != std::string::npos) m = m.substr(0, pos);
+                if (!m.empty()) {
+                    Config::instance().selectedModel = m;
+                    std::string err;
+                    Config::instance().save(err);
+                    // 同步首页下拉的选中项，让首页显示的模型名/对钩一起更新
+                    HWND homeCombo = GetDlgItem(pageStatus_, IDC_CB_MODEL);
+                    if (homeCombo) {
+                        for (size_t k = 0; k < modelCatalogNames_.size(); ++k) {
+                            if (_stricmp(modelCatalogNames_[k].c_str(), m.c_str()) == 0) {
+                                ComboBox_SetCurSel(homeCombo, (int)k);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            // 重绘两处下拉，让对钩移动
+            InvalidateRect(chatModel_, nullptr, FALSE);
+            HWND homeCombo2 = GetDlgItem(pageStatus_, IDC_CB_MODEL);
+            if (homeCombo2) InvalidateRect(homeCombo2, nullptr, FALSE);
         } else if (def && def->kind == Ck::EffortBtn && code == BN_CLICKED) {
             if (!IsWindowEnabled(reinterpret_cast<HWND>(lp))) return 0;
             effort_ = effortFromId(id);
@@ -306,6 +515,12 @@ LRESULT WindowController::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
         return 0;
     }
     case WM_TIMER:
+        if (wp == kTimerChatCopied) {
+            chatCopiedIndex_ = (size_t)-1;
+            KillTimer(hwnd, kTimerChatCopied);
+            if (pageChat_) InvalidateRect(pageChat_, nullptr, FALSE);
+            return 0;
+        }
         if (wp == kTimerApiKeyHint) {
             KillTimer(hwnd, kTimerApiKeyHint);
             setControlText(GetDlgItem(pageStatus_, IDC_ST_KEYHINT), L"");
@@ -344,6 +559,16 @@ LRESULT WindowController::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
             refreshStatusPage(hwnd);
         }
         return 0;
+    case WM_APP_CHAT_DELTA:
+        return onChatDelta(wp, lp);
+    case WM_APP_CHAT_DONE:
+        return onChatDone(wp, lp);
+    case WM_APP_CHAT_SYNC:
+        if (uiCreated_ && pageChat_) {
+            int cw = logicalWidth(pageChat_), ch = logicalHeight(pageChat_);
+            syncChatBubbleEdits(cw, ch, (float)chatScroll_);
+        }
+        return 0;
     case WM_APP_TRAY: {
         WORD event = LOWORD(lp);
         if (event == WM_CONTEXTMENU) showTrayMenu(hwnd);
@@ -362,9 +587,11 @@ LRESULT WindowController::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
                 nid_.uFlags = NIF_INFO;
                 wcscpy_s(nid_.szInfo, L"Trae Relay 仍在托盘运行，右键图标可退出。");
                 wcscpy_s(nid_.szInfoTitle, L"Trae Relay");
-                nid_.dwInfoFlags = NIIF_INFO;
+                nid_.dwInfoFlags = NIIF_NONE | NIIF_NOSOUND;  // 纯文字气泡：无图标、静音
+                Shell_NotifyIconW(NIM_MODIFY, &nid_);  // 弹气泡（uFlags=NIF_INFO）
+                // 关键：气泡后必须再把 TIP/SHOWTIP 同步给系统，否则悬停名称失效
+                nid_.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP | NIF_SHOWTIP;
                 Shell_NotifyIconW(NIM_MODIFY, &nid_);
-                nid_.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
             }
         } else {
             trayRemove();

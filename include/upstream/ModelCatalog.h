@@ -33,6 +33,9 @@ public:
 private:
     // 一次完整拉取 + 合并 + 提交；成功更新缓存并自增 version
     bool refreshOnce(Account& acc, std::string& err);
+    // 模型表磁盘快照：启动先 loadCache 秒显，刷新成功后 saveCache 落盘
+    void saveCache(const Account& acc);
+    bool loadCache(const Account& acc);
 
     mutable std::mutex m_mtx;
     std::vector<ModelCaps> m_cache;
